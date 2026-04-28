@@ -1,0 +1,120 @@
+name: Build Windows ARM64 Wheel for Cryptography
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'cryptography version to build (e.g., 44.0.0). Leave empty to use latest.'
+        required: false
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/build-windows-arm64-wheel.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-arm64:
+    name: "cryptography ${{ matrix.python-config.abi_version || matrix.python-config.python_version }} win-arm64"
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-config:
+          # abi3 wheel: stable ABI, compatible with Python 3.9 and later
+          - { python_version: "3.11", abi_version: "py39",  artifact_suffix: "abi3-py39"  }
+          # abi3 wheel: stable ABI, compatible with Python 3.11 and later
+          - { python_version: "3.11", abi_version: "py311", artifact_suffix: "abi3-py311" }
+
+    env:
+      CARGO_BUILD_TARGET: aarch64-pc-windows-msvc
+      OPENSSL_DIR: C:\openssl-arm64
+      OPENSSL_STATIC: "1"
+
+    steps:
+      - name: Set up Python ${{ matrix.python-config.python_version }} (x64 host)
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-config.python_version }}
+          architecture: x64
+
+      - name: Install Rust toolchain (stable) with Windows ARM64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Cache OpenSSL ARM64 Windows static libraries
+        id: cache-openssl
+        uses: actions/cache@v4
+        with:
+          path: C:\openssl-arm64
+          key: openssl-arm64-windows-static-vcpkg-v1
+          restore-keys: |
+            openssl-arm64-windows-static-vcpkg-
+
+      - name: Bootstrap vcpkg
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+          C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+        shell: cmd
+
+      - name: Build and install OpenSSL for ARM64 Windows (via vcpkg)
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          C:\vcpkg\vcpkg.exe install openssl:arm64-windows-static
+          xcopy C:\vcpkg\installed\arm64-windows-static C:\openssl-arm64\ /E /I /Y /Q
+        shell: cmd
+
+      - name: Determine cryptography version to build
+        id: version
+        run: |
+          if [[ -n "${{ github.event.inputs.version }}" ]]; then
+            echo "value=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            VERSION=$(python -c "
+import urllib.request, json, sys
+try:
+    resp = urllib.request.urlopen('https://pypi.org/pypi/cryptography/json', timeout=30)
+    d = json.loads(resp.read())
+    print(d['info']['version'])
+except Exception as e:
+    print(f'ERROR: Failed to fetch latest cryptography version from PyPI: {e}', file=sys.stderr)
+    sys.exit(1)
+")
+            echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+        shell: bash
+
+      - name: Download cryptography source distribution
+        run: |
+          pip download "cryptography==${{ steps.version.outputs.value }}" \
+            --no-deps \
+            --no-binary=:all: \
+            -d sdist/
+        shell: bash
+
+      - name: Install uv (build frontend)
+        run: pip install uv
+        shell: bash
+
+      - name: Build Windows ARM64 wheel
+        run: |
+          BUILD_CONFIG_SETTINGS="--config-settings=build-args=--features=pyo3/abi3-${{ matrix.python-config.abi_version }}"
+          mkdir wheelhouse
+          uv build --wheel sdist/cryptography-*.tar.gz \
+            ${BUILD_CONFIG_SETTINGS} \
+            -o wheelhouse/
+        shell: bash
+
+      - name: List produced wheels
+        run: ls -la wheelhouse/
+        shell: bash
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: "cryptography-${{ steps.version.outputs.value }}-win-arm64-${{ matrix.python-config.artifact_suffix }}"
+          path: wheelhouse/*.whl
